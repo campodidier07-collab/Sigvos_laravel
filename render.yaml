@@ -12,6 +12,8 @@ services:
         value: production
       - key: APP_DEBUG
         value: "false"
+      - key: APP_URL
+        value: https://sigvos-laravel.onrender.com
       - key: APP_KEY
         value: base64:tjcM/EynilkZ0LE/rCdLH7pTEHm39hHM+XBTfykGn/I=
       - key: LOG_CHANNEL

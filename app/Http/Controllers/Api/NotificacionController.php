@@ -17,7 +17,7 @@ class NotificacionController extends Controller
         $user = $request->user();
 
         $query = Notificacion::where('id_usuario', $user->id)
-            ->with(['cultivo:id,codigo,variedad', 'actividad:id,descripcion,fecha_programada'])
+            ->with(['cultivo:id,codigo,id_variedad', 'cultivo.variedad:id,nombre', 'actividad:id,descripcion,fecha_programada'])
             ->orderByDesc('creado_en');
 
         if ($request->filled('solo_no_leidas') && $request->boolean('solo_no_leidas')) {

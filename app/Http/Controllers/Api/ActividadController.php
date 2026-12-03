@@ -7,22 +7,26 @@ use App\Http\Resources\ActividadResource;
 use App\Models\Actividad;
 use App\Models\Cultivo;
 use App\Models\Notificacion;
-use App\Models\TipoActividad;
 use App\Models\Usuario;
+use App\Services\RecordatorioService;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 
 class ActividadController extends Controller
 {
     /**
-     * Listar actividades con filtros de estado, búsqueda y paginación.
+     * Listar actividades con filtros de estado, cultivo, tipo, búsqueda y paginación.
      */
     public function index(Request $request): JsonResponse
     {
         $usuario = $request->user();
+
+        if ($usuario->isAdmin()) {
+            app(RecordatorioService::class)->evaluarAlertasYRecordatorios();
+        }
 
         $query = Actividad::with([
             'cultivo.lote',
@@ -33,22 +37,22 @@ class ActividadController extends Controller
             'creadoPor',
         ]);
 
-        // Si es trabajador, solo ve las actividades asignadas a él
         if ($usuario->esTrabajador()) {
             $query->where('asignado_a', $usuario->id);
         }
 
-        // Filtro por estado
         if ($request->filled('estado') && $request->estado !== 'todos') {
             $query->where('estado', $request->estado);
         }
 
-        // Filtro por cultivo
         if ($request->filled('id_cultivo')) {
             $query->where('id_cultivo', $request->id_cultivo);
         }
 
-        // Búsqueda por descripción o código de cultivo
+        if ($request->filled('id_tipo_actividad')) {
+            $query->where('id_tipo_actividad', $request->id_tipo_actividad);
+        }
+
         if ($request->filled('buscar')) {
             $busqueda = $request->buscar;
             $query->where(function ($q) use ($busqueda) {
@@ -57,7 +61,6 @@ class ActividadController extends Controller
             });
         }
 
-        // Conteos rápidos para tabs
         $statsQuery = clone $query;
         $conteos = [
             'total'       => (clone $query)->count(),
@@ -67,7 +70,7 @@ class ActividadController extends Controller
         ];
 
         $perPage = (int) $request->input('per_page', 15);
-        $actividades = $query->orderBy('fecha_programada')->paginate($perPage);
+        $actividades = $query->orderByDesc('fecha_programada')->paginate($perPage);
 
         return response()->json([
             'conteos' => $conteos,
@@ -76,7 +79,7 @@ class ActividadController extends Controller
     }
 
     /**
-     * Programar una nueva actividad agrícola.
+     * Programar una nueva actividad agrícola (HU DP-10 y HU DP-13).
      */
     public function store(Request $request): JsonResponse
     {
@@ -87,12 +90,11 @@ class ActividadController extends Controller
             'id_tipo_actividad' => ['required', 'exists:tipos_actividad,id'],
             'asignado_a'        => ['nullable', 'exists:usuarios,id'],
             'fecha_programada'  => ['required', 'date'],
-            'descripcion'       => ['required', 'string', 'max:500'],
+            'descripcion'       => ['required', 'string', 'min:5', 'max:500'],
             'observaciones'     => ['nullable', 'string', 'max:1000'],
             'fotografia'        => ['nullable', 'image', 'max:10240'],
         ]);
 
-        // Si es trabajador, se asigna a sí mismo por defecto
         if ($usuario->esTrabajador()) {
             $validated['asignado_a'] = $usuario->id;
         } elseif (empty($validated['asignado_a'])) {
@@ -109,32 +111,107 @@ class ActividadController extends Controller
         $actividad = Actividad::create($validated);
         $actividad->load(['cultivo.lote', 'tipoActividad', 'asignadoA', 'creadoPor']);
 
-        // Notificar si aplica
         if ($usuario->esTrabajador()) {
-            // Notificar administradores
             $admins = Usuario::where('id_rol', 1)->where('activo', true)->get();
             foreach ($admins as $adm) {
                 Notificacion::create([
                     'id_usuario'   => $adm->id,
                     'id_actividad' => $actividad->id,
                     'tipo'         => 'actividad',
+                    'prioridad'    => 'normal',
                     'titulo'       => 'Nueva actividad registrada',
                     'mensaje'      => "El trabajador {$usuario->nombre} programó una nueva labor: {$actividad->descripcion}",
+                    'creado_en'    => now(),
                 ]);
             }
         } elseif ($actividad->asignado_a !== $usuario->id) {
-            // Notificar al trabajador asignado
             Notificacion::create([
                 'id_usuario'   => $actividad->asignado_a,
                 'id_actividad' => $actividad->id,
                 'tipo'         => 'actividad',
+                'prioridad'    => 'alta',
                 'titulo'       => 'Nueva actividad asignada',
                 'mensaje'      => "Se te ha programado una nueva labor: {$actividad->descripcion}",
+                'creado_en'    => now(),
             ]);
         }
 
+        app(RecordatorioService::class)->evaluarAlertasYRecordatorios();
+
         return response()->json([
             'message' => 'Actividad programada correctamente.',
+            'data'    => new ActividadResource($actividad),
+        ], 201);
+    }
+
+    /**
+     * HU DP-13 & HU DP-14: Registrar directamente una labor agrícola ya ejecutada/realizada.
+     */
+    public function registrarRealizada(Request $request): JsonResponse
+    {
+        $usuario = $request->user();
+
+        $datos = $request->validate([
+            'id_cultivo'        => ['required', 'exists:cultivos,id'],
+            'id_tipo_actividad' => ['required', 'exists:tipos_actividad,id'],
+            'fecha_realizacion' => ['nullable', 'date', 'before_or_equal:today'],
+            'descripcion'       => ['required', 'string', 'min:10', 'max:500'],
+            'observaciones'     => ['nullable', 'string', 'max:1000'],
+            'fotografia'        => ['nullable', 'image', 'mimes:jpeg,png,jpg,gif,webp', 'max:10240'],
+        ], [
+            'fecha_realizacion.before_or_equal' => 'La fecha de la actividad realizada no puede ser una fecha futura.',
+            'descripcion.min'                   => 'La descripción de la labor realizada es insuficiente (mínimo 10 caracteres).',
+        ]);
+
+        $cultivo = Cultivo::with('lote')->findOrFail($datos['id_cultivo']);
+
+        // HU DP-14 Criterio 5: Bloqueo en cultivos no asignados al trabajador
+        if ($usuario->esTrabajador()) {
+            $asignado = $cultivo->lote && $cultivo->lote->trabajadores()->where('id_usuario', $usuario->id)->exists();
+            if (! $asignado) {
+                return response()->json([
+                    'message' => 'No tienes permisos para registrar actividades en un cultivo de un lote no asignado.',
+                ], 403);
+            }
+        }
+
+        // HU DP-14 Criterio 3: Restricción sobre cultivos finalizados
+        if (in_array($cultivo->estado, ['cosechado', 'perdido']) || ! $cultivo->estaActivo()) {
+            return response()->json([
+                'message' => 'No se pueden registrar actividades en un cultivo que ya ha sido finalizado o cosechado.',
+                'errors'  => [
+                    'id_cultivo' => ['El cultivo ya ha finalizado su ciclo productivo.'],
+                ],
+            ], 422);
+        }
+
+        $fechaEjecucion = ! empty($datos['fecha_realizacion'])
+            ? $datos['fecha_realizacion']
+            : Carbon::today()->toDateString();
+
+        $rutaFoto = null;
+        if ($request->hasFile('fotografia')) {
+            $rutaFoto = $request->file('fotografia')->store('actividades_evidencia', 'public');
+        }
+
+        $actividad = Actividad::create([
+            'id_cultivo'        => $datos['id_cultivo'],
+            'id_tipo_actividad' => $datos['id_tipo_actividad'],
+            'creado_por'        => $usuario->id,
+            'asignado_a'        => $usuario->id,
+            'ejecutado_por'     => $usuario->id,
+            'estado'            => 'completada',
+            'fecha_programada'  => $fechaEjecucion,
+            'fecha_ejecucion'   => $fechaEjecucion,
+            'descripcion'       => $datos['descripcion'],
+            'observaciones'     => $datos['observaciones'] ?? null,
+            'fotografia'        => $rutaFoto,
+        ]);
+
+        $actividad->load(['cultivo.lote', 'cultivo.variedad', 'tipoActividad', 'asignadoA', 'ejecutadoPor', 'creadoPor']);
+
+        return response()->json([
+            'message' => 'Actividad realizada registrada correctamente en el historial.',
             'data'    => new ActividadResource($actividad),
         ], 201);
     }
@@ -166,7 +243,7 @@ class ActividadController extends Controller
     }
 
     /**
-     * Actualizar datos o estado de la actividad.
+     * Actualizar datos o estado de la actividad (HU DP-10 y HU DP-12).
      */
     public function update(Request $request, Actividad $actividade): JsonResponse
     {
@@ -177,29 +254,45 @@ class ActividadController extends Controller
             return response()->json(['message' => 'No puedes modificar esta actividad.'], 403);
         }
 
+        if ($actividad->estado === 'completada' && $request->input('estado') !== 'completada') {
+            return response()->json([
+                'message' => 'Operación denegada: La actividad ya fue completada y no permite modificaciones.',
+            ], 422);
+        }
+
         $validated = $request->validate([
-            'estado'            => ['required', 'string', Rule::in(['pendiente', 'completada', 'cancelada'])],
-            'descripcion'       => ['nullable', 'string', 'max:500'],
-            'observaciones'     => ['nullable', 'string', 'max:1000'],
-            'fecha_ejecucion'   => ['nullable', 'date'],
-            'fotografia'        => ['nullable', 'image', 'max:10240'],
+            'estado'              => ['required', 'string', Rule::in(['pendiente', 'completada', 'cancelada'])],
+            'descripcion'         => ['nullable', 'string', 'max:500'],
+            'observaciones'       => ['nullable', 'string', 'max:1000'],
+            'fecha_ejecucion'     => ['nullable', 'date', 'before_or_equal:today'],
+            'fotografia'          => ['nullable', 'image', 'max:10240'],
+            'alcance_recurrencia' => ['nullable', 'in:solo_esta,todas_pendientes'],
         ]);
 
         if ($usuario->isAdmin()) {
             $adminValidations = $request->validate([
+                'id_cultivo'        => ['nullable', 'exists:cultivos,id'],
                 'id_tipo_actividad' => ['nullable', 'exists:tipos_actividad,id'],
                 'asignado_a'        => ['nullable', 'exists:usuarios,id'],
                 'fecha_programada'  => ['nullable', 'date'],
             ]);
-            $validated = array_merge($validated, $adminValidations);
+            $validated = array_merge($validated, array_filter($adminValidations, fn ($v) => ! is_null($v)));
+        }
+
+        if ($usuario->isAdmin() && isset($validated['fecha_programada']) && $actividad->fecha_programada != $validated['fecha_programada']) {
+            app(RecordatorioService::class)->cancelarRecordatoriosActividad($actividad->id);
         }
 
         if ($validated['estado'] === 'completada') {
-            $validated['ejecutado_por'] = $usuario->id;
+            $validated['ejecutado_por'] = $actividad->ejecutado_por ?: $usuario->id;
             $validated['fecha_ejecucion'] = $validated['fecha_ejecucion'] ?? now()->format('Y-m-d');
+            app(RecordatorioService::class)->cancelarRecordatoriosActividad($actividad->id);
         } elseif (in_array($validated['estado'], ['pendiente', 'cancelada'])) {
             $validated['ejecutado_por'] = null;
             $validated['fecha_ejecucion'] = null;
+            if ($validated['estado'] === 'cancelada') {
+                app(RecordatorioService::class)->cancelarRecordatoriosActividad($actividad->id);
+            }
         }
 
         if ($request->hasFile('fotografia')) {
@@ -209,7 +302,37 @@ class ActividadController extends Controller
             $validated['fotografia'] = $request->file('fotografia')->store('actividades_evidencia', 'public');
         }
 
+        $alcanceRecurrencia = $validated['alcance_recurrencia'] ?? 'solo_esta';
+        unset($validated['alcance_recurrencia']);
+
+        if ($alcanceRecurrencia === 'todas_pendientes' && ! empty($actividad->grupo_recurrencia)) {
+            $camposMasivos = array_filter([
+                'descripcion'   => $validated['descripcion'] ?? null,
+                'observaciones' => $validated['observaciones'] ?? null,
+            ], fn ($v) => ! is_null($v));
+
+            if ($usuario->isAdmin()) {
+                foreach (['id_cultivo', 'id_tipo_actividad', 'asignado_a'] as $campo) {
+                    if (isset($validated[$campo])) {
+                        $camposMasivos[$campo] = $validated[$campo];
+                    }
+                }
+            }
+
+            if (! empty($camposMasivos)) {
+                Actividad::where('grupo_recurrencia', $actividad->grupo_recurrencia)
+                    ->where('estado', 'pendiente')
+                    ->where('id', '!=', $actividad->id)
+                    ->update($camposMasivos);
+            }
+        }
+
         $actividad->update($validated);
+
+        if ($validated['estado'] === 'pendiente') {
+            app(RecordatorioService::class)->evaluarAlertasYRecordatorios();
+        }
+
         $actividad->load(['cultivo.lote', 'tipoActividad', 'asignadoA', 'ejecutadoPor']);
 
         return response()->json([
@@ -219,7 +342,7 @@ class ActividadController extends Controller
     }
 
     /**
-     * Endpoint express para marcar una actividad como completada.
+     * Endpoint express para marcar una actividad como completada con opción de adjuntar evidencia (HU DP-15).
      */
     public function marcarCompletada(Request $request, Actividad $actividad): JsonResponse
     {
@@ -229,17 +352,54 @@ class ActividadController extends Controller
             return response()->json(['message' => 'No tienes asignada esta actividad.'], 403);
         }
 
-        $actividad->update([
-            'estado'          => 'completada',
-            'ejecutado_por'   => $usuario->id,
-            'fecha_ejecucion' => now()->format('Y-m-d'),
-            'observaciones'   => $request->input('observaciones', $actividad->observaciones),
+        $request->validate([
+            'fecha_ejecucion' => ['nullable', 'date', 'before_or_equal:today'],
+            'fotografia'      => ['nullable', 'image', 'mimes:jpeg,png,jpg,gif,webp', 'max:10240'],
+            'observaciones'   => ['nullable', 'string', 'max:1000'],
         ]);
 
-        $actividad->load(['cultivo.lote', 'tipoActividad', 'asignadoA']);
+        $datosActualizar = [
+            'estado'          => 'completada',
+            'ejecutado_por'   => $usuario->id,
+            'fecha_ejecucion' => $request->input('fecha_ejecucion', now()->format('Y-m-d')),
+            'observaciones'   => $request->input('observaciones', $actividad->observaciones),
+        ];
+
+        if ($request->hasFile('fotografia')) {
+            if ($actividad->fotografia && Storage::disk('public')->exists($actividad->fotografia)) {
+                Storage::disk('public')->delete($actividad->fotografia);
+            }
+            $datosActualizar['fotografia'] = $request->file('fotografia')->store('actividades_evidencia', 'public');
+        }
+
+        $actividad->update($datosActualizar);
+        app(RecordatorioService::class)->cancelarRecordatoriosActividad($actividad->id);
+
+        $actividad->load(['cultivo.lote', 'tipoActividad', 'asignadoA', 'ejecutadoPor']);
 
         return response()->json([
             'message' => 'Actividad marcada como completada.',
+            'data'    => new ActividadResource($actividad),
+        ]);
+    }
+
+    /**
+     * Cancelar actividad programada y limpiar sus recordatorios (Criterio 7).
+     */
+    public function cancelar(Request $request, Actividad $actividad): JsonResponse
+    {
+        $usuario = $request->user();
+
+        if (! $usuario->isAdmin() && $actividad->asignado_a !== $usuario->id) {
+            return response()->json(['message' => 'No tienes permisos para cancelar esta actividad.'], 403);
+        }
+
+        app(RecordatorioService::class)->cancelarRecordatoriosActividad($actividad->id);
+        $actividad->update(['estado' => 'cancelada']);
+        $actividad->load(['cultivo.lote', 'tipoActividad', 'asignadoA']);
+
+        return response()->json([
+            'message' => 'Actividad cancelada y recordatorio eliminado.',
             'data'    => new ActividadResource($actividad),
         ]);
     }
@@ -254,6 +414,7 @@ class ActividadController extends Controller
             return response()->json(['message' => 'No tienes permisos para eliminar actividades.'], 403);
         }
 
+        app(RecordatorioService::class)->cancelarRecordatoriosActividad($actividad->id);
         $actividad->delete();
 
         return response()->json([
@@ -301,13 +462,16 @@ class ActividadController extends Controller
         }
 
         // 2. Cosechas estimadas
-        $cultivos = Cultivo::with(['lote', 'variedad'])
+        $cultivosQuery = Cultivo::with(['lote', 'variedad'])
             ->whereNotNull('activo_en_lote')
             ->whereNotNull('fecha_cosecha_estimada')
-            ->whereBetween('fecha_cosecha_estimada', [$start, $end])
-            ->get();
+            ->whereBetween('fecha_cosecha_estimada', [$start, $end]);
 
-        foreach ($cultivos as $c) {
+        if ($usuario->esTrabajador()) {
+            $cultivosQuery->whereHas('lote.trabajadores', fn ($q) => $q->where('id_usuario', $usuario->id));
+        }
+
+        foreach ($cultivosQuery->get() as $c) {
             $eventos[] = [
                 'id'       => 'cos_' . $c->id,
                 'tipo'     => 'cosecha',
