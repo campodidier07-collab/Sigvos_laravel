@@ -6,13 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\CultivoResource;
 use App\Models\Cultivo;
 use App\Models\Lote;
+use App\Models\Notificacion;
 use App\Models\Variedad;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Validation\Rule;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 
 class CultivoController extends Controller
 {
@@ -73,13 +74,13 @@ class CultivoController extends Controller
             'id_lote'                => ['required', 'exists:lotes,id'],
             'id_variedad'            => ['required', 'exists:variedades,id'],
             'codigo'                 => ['nullable', 'string', 'max:50', 'unique:cultivos,codigo'],
-            'fecha_siembra'          => ['required', 'date'],
+            'fecha_siembra'          => ['required', 'date', 'before_or_equal:today'],
             'fecha_cosecha_estimada' => ['nullable', 'date', 'after_or_equal:fecha_siembra'],
             'observaciones'          => ['nullable', 'string', 'max:1000'],
-            'fotografia'             => ['nullable', 'image', 'max:10240'],
+            'fotografia'             => ['nullable', 'image', 'mimes:jpeg,png,jpg,gif,webp', 'max:10240'],
         ]);
 
-        $lote = Lote::findOrFail($validated['id_lote']);
+        $lote = Lote::with('trabajadores')->findOrFail($validated['id_lote']);
 
         // Si es trabajador, verificar asignación
         if ($usuario->esTrabajador() && ! $lote->trabajadores()->where('id_usuario', $usuario->id)->exists()) {
@@ -90,6 +91,9 @@ class CultivoController extends Controller
         if ($lote->estado !== 'disponible' || $lote->cultivoActivo()->exists()) {
             return response()->json([
                 'message' => 'El lote seleccionado no está disponible. Solo se pueden registrar siembras en lotes disponibles.',
+                'errors'  => [
+                    'id_lote' => ['El lote seleccionado no está disponible para sembrar.'],
+                ],
             ], 422);
         }
 
@@ -107,7 +111,7 @@ class CultivoController extends Controller
             $prefijo = strtoupper(substr(preg_replace('/[^A-Za-z0-9]/', '', Str::ascii($variedad->nombre)), 0, 3));
             $prefijo = str_pad($prefijo, 3, 'X');
             $loteIdent = preg_replace('/[^A-Za-z0-9]/', '', Str::ascii($lote->identificador));
-            $validated['codigo'] = sprintf('%s-%s-%s', $prefijo, substr($loteIdent, 0, 5), date('Ymd-His'));
+            $validated['codigo'] = sprintf('CULT-%s-%s-%s', $prefijo, substr($loteIdent, 0, 5), date('ymd-Hi'));
         }
 
         $validated['registrado_por'] = $usuario->id;
@@ -115,15 +119,29 @@ class CultivoController extends Controller
         $validated['activo_en_lote'] = $lote->id;
 
         if ($request->hasFile('fotografia')) {
-            $validated['fotografia'] = $request->file('fotografia')->store('cultivos', 'public');
+            $validated['fotografia'] = $request->file('fotografia')->store('cultivos_portadas', 'public');
         }
 
         $cultivo = DB::transaction(function () use ($validated, $lote) {
             $nuevo = Cultivo::create($validated);
-            // Marcar el lote como ocupado
             $lote->update(['estado' => 'ocupado']);
             return $nuevo;
         });
+
+        // Notificar a los trabajadores asignados al lote si quien registra es un administrador
+        if ($usuario->isAdmin()) {
+            foreach ($lote->trabajadores as $trabajador) {
+                Notificacion::create([
+                    'id_usuario' => $trabajador->id,
+                    'id_cultivo' => $cultivo->id,
+                    'tipo'       => 'cultivo',
+                    'prioridad'  => 'normal',
+                    'titulo'     => 'Nuevo cultivo asignado a tu lote',
+                    'mensaje'    => "Se ha registrado el cultivo {$cultivo->codigo} en el lote {$lote->nombre}, al cual estás asignado.",
+                    'creado_en'  => now(),
+                ]);
+            }
+        }
 
         $cultivo->load(['lote', 'variedad.tipoCultivo', 'registradoPor']);
 
@@ -150,7 +168,7 @@ class CultivoController extends Controller
             'registradoPor',
             'actividades.tipoActividad',
             'actividades.asignadoA',
-            'fotos',
+            'fotos.usuario',
         ]);
 
         return response()->json([
@@ -159,10 +177,118 @@ class CultivoController extends Controller
     }
 
     /**
+     * Actualizar información o estado de un cultivo.
+     */
+    public function update(Request $request, Cultivo $cultivo): JsonResponse
+    {
+        $usuario = $request->user();
+
+        if ($usuario->esTrabajador() && ! $cultivo->lote?->trabajadores()->where('id_usuario', $usuario->id)->exists()) {
+            return response()->json(['message' => 'No tienes permisos para editar este cultivo.'], 403);
+        }
+
+        $datos = $request->validate([
+            'id_variedad'            => ['sometimes', 'required', 'exists:variedades,id'],
+            'codigo'                 => ['sometimes', 'required', 'string', 'max:50', Rule::unique('cultivos', 'codigo')->ignore($cultivo->id)],
+            'estado'                 => ['sometimes', 'required', Rule::in(['sembrado', 'creciendo', 'cosechado', 'perdido'])],
+            'fecha_siembra'          => ['sometimes', 'required', 'date'],
+            'fecha_cosecha_estimada' => ['nullable', 'date'],
+            'fecha_cosecha_real'     => ['nullable', 'date'],
+            'cantidad_cosechada_kg'  => ['nullable', 'numeric', 'min:0'],
+            'observaciones'          => ['nullable', 'string', 'max:1000'],
+            'fotografia'             => ['nullable', 'image', 'mimes:jpeg,png,jpg,gif,webp', 'max:10240'],
+        ]);
+
+        $nuevoEstado = $datos['estado'] ?? $cultivo->estado;
+
+        if (in_array($nuevoEstado, ['cosechado', 'perdido'])) {
+            $datos['activo_en_lote'] = null;
+            if ($nuevoEstado === 'cosechado') {
+                $fechaReal = $datos['fecha_cosecha_real'] ?? $cultivo->fecha_cosecha_real;
+                $cantReal = $datos['cantidad_cosechada_kg'] ?? $cultivo->cantidad_cosechada_kg;
+                if (empty($fechaReal) || is_null($cantReal)) {
+                    return response()->json([
+                        'message' => 'La fecha real y la cantidad son obligatorias al marcar como cosechado.',
+                        'errors'  => [
+                            'fecha_cosecha_real' => ['La fecha real y la cantidad cosechada son obligatorias.'],
+                        ],
+                    ], 422);
+                }
+            }
+        } elseif ($cultivo->activo_en_lote === null) {
+            if ($cultivo->lote && $cultivo->lote->cultivoActivo()->where('id', '!=', $cultivo->id)->exists()) {
+                return response()->json([
+                    'message' => 'No puedes reactivar este cultivo porque el lote ya tiene otro cultivo activo.',
+                    'errors'  => [
+                        'estado' => ['El lote ya tiene otro cultivo activo en curso.'],
+                    ],
+                ], 422);
+            }
+            $datos['activo_en_lote'] = $cultivo->id_lote;
+        }
+
+        if ($request->hasFile('fotografia')) {
+            if ($cultivo->fotografia && Storage::disk('public')->exists($cultivo->fotografia)) {
+                Storage::disk('public')->delete($cultivo->fotografia);
+            }
+            $datos['fotografia'] = $request->file('fotografia')->store('cultivos_portadas', 'public');
+        }
+
+        DB::transaction(function () use ($cultivo, $datos) {
+            $cultivo->update($datos);
+
+            if (array_key_exists('activo_en_lote', $datos) && $datos['activo_en_lote'] === null) {
+                $cultivo->lote?->update(['estado' => 'disponible']);
+            } elseif ($cultivo->lote && $cultivo->lote->estado === 'disponible') {
+                $cultivo->lote->update(['estado' => 'ocupado']);
+            }
+        });
+
+        $cultivo->load(['lote', 'variedad.tipoCultivo', 'registradoPor']);
+
+        return response()->json([
+            'message' => 'Cultivo actualizado correctamente.',
+            'data'    => new CultivoResource($cultivo),
+        ]);
+    }
+
+    /**
+     * Eliminar un cultivo (Solo Administradores, si no tiene actividades).
+     */
+    public function destroy(Request $request, Cultivo $cultivo): JsonResponse
+    {
+        if (! $request->user()->isAdmin()) {
+            return response()->json(['message' => 'No tienes permisos para eliminar cultivos.'], 403);
+        }
+
+        if ($cultivo->actividades()->count() > 0) {
+            return response()->json([
+                'message' => 'No se puede eliminar porque tiene actividades registradas. Marca como "perdido" si deseas cerrarlo.',
+            ], 422);
+        }
+
+        $lote = $cultivo->lote;
+        $cultivo->delete();
+
+        if ($lote && ! $lote->cultivoActivo()->exists()) {
+            $lote->update(['estado' => 'disponible']);
+        }
+
+        return response()->json([
+            'message' => 'Cultivo eliminado permanentemente.',
+        ]);
+    }
+
+    /**
      * Finalizar o registrar cosecha de un cultivo.
      */
     public function finalizar(Request $request, Cultivo $cultivo): JsonResponse
     {
+        $usuario = $request->user();
+        if ($usuario->esTrabajador() && ! $cultivo->lote?->trabajadores()->where('id_usuario', $usuario->id)->exists()) {
+            return response()->json(['message' => 'No tienes permisos sobre este cultivo.'], 403);
+        }
+
         $validated = $request->validate([
             'fecha_cosecha_real'    => ['required', 'date'],
             'cantidad_cosechada_kg' => ['required', 'numeric', 'min:0'],
@@ -179,7 +305,6 @@ class CultivoController extends Controller
                 'observaciones'         => $validated['observaciones'] ?? $cultivo->observaciones,
             ]);
 
-            // Liberar el lote
             $estadoLote = $validated['estado_siguiente_lote'] ?? 'disponible';
             $cultivo->lote?->update(['estado' => $estadoLote]);
         });
